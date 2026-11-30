@@ -29,7 +29,7 @@ with patch.dict(
         "nonebot_plugin_localstore": SimpleNamespace(get_plugin_data_dir=lambda: Path("/tmp/unused-image-cache")),
         "nonebot": SimpleNamespace(),
         "nonebot.log": SimpleNamespace(logger=logging.getLogger("image-cache-test")),
-        "nonebot.adapters.onebot.v11": SimpleNamespace(Message=list),
+        "nonebot.adapters.onebot.v11": SimpleNamespace(Message=list, MessageSegment=SimpleNamespace),
     },
 ):
     cache_module = import_module("image_cache_tests_package.ImageCache")
@@ -115,7 +115,8 @@ class ImageCacheTest(unittest.IsolatedAsyncioTestCase):
         self.blocked["same"] = asyncio.Event()
 
         class GroupEvent(SimpleNamespace):
-            def get_message(inner):
+            @property
+            def original_message(inner):
                 return [SimpleNamespace(type="image", data={"url": self.url(), "file": "same.png"})]
 
         source = ast.parse((PACKAGE_PATH / "__init__.py").read_text())

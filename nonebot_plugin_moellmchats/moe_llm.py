@@ -37,12 +37,14 @@ from .response_utils import (
     build_image_reference,
     extract_image_generation_calls,
     extract_response_output_text,
+    format_text_with_image_context,
     is_long_message,
     normalize_image_summary,
     parse_assistant_response_payload,
     replace_image_placeholders,
 )
 from .group_context import collect_group_context
+from .outbound import model_reply
 from .agy_acp import (
     DEFAULT_AGY_MODEL,
     close_shared_acp_client,
@@ -335,7 +337,10 @@ class MoeLlm:
         )
 
     def prompt_handler(self):
-        recent_context = list(context_dict[self.session_key])[:-1]
+        recent_context = [
+            entry for entry in context_dict[self.session_key]
+            if entry.get("message_id") != self.event.message_id
+        ]
         safeguards_enabled = config_parser.get_config("safeguards_enabled") is not False
         self.prompt = build_group_chat_prompt(
             BASE_PROMPT,
@@ -348,7 +353,8 @@ class MoeLlm:
 
     async def _send_text_response(self, text: str):
         if not is_long_message(text) or not hasattr(self.event, "group_id"):
-            await self.send_reply_message(text)
+            with model_reply():
+                await self.send_reply_message(text)
             return
 
         nodes = [
@@ -369,7 +375,8 @@ class MoeLlm:
             )
         except Exception:
             logger.error(traceback.format_exc())
-            await self.send_reply_message(text)
+            with model_reply():
+                await self.send_reply_message(text)
 
     async def stream_llm_chat(
         self, session, url, headers, data, proxy, is_segment=False
@@ -1786,15 +1793,14 @@ class MoeLlm:
         self.messages_handler.update_current_user_message_with_image_summaries()
 
     def _sync_group_context_with_current_user_message(self):
-        session_messages = context_dict[self.session_key]
-        if not session_messages:
+        if not self.messages_handler.current_images:
             return
-        sender_name = self.event.sender.card or self.event.sender.nickname
-        session_messages[-1] = {
-            "speaker_name": sender_name,
-            "content": self.messages_handler.new_user_msg["content"],
-            "images": self.messages_handler.current_images,
-        }
+        for entry in reversed(context_dict[self.session_key]):
+            if entry.get("message_id") == self.event.message_id:
+                images = self.messages_handler.current_images
+                entry["content"] = format_text_with_image_context(entry["content"], images)
+                entry["images"] = images
+                break
 
     def _can_use_group_image_cache(self) -> bool:
         return hasattr(self.event, "group_id")

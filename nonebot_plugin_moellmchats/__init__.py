@@ -146,6 +146,7 @@ async def context_dict_func(bot: Bot, event: MessageEvent):
             sender_name = event.sender.card or event.sender.nickname
             llm.context_dict[_session_key(event)].append(
                 {
+                    "message_id": event.message_id,
                     "speaker_name": sender_name,
                     "content": "".join(message_dict["text"]),
                     "images": message_dict["images"],
@@ -359,7 +360,8 @@ async def handle_private_llm(bot: Bot, event: MessageEvent):
     if not isinstance(event, PrivateMessageEvent):
         return
     format_message_dict = await format_message(event, bot)
-    plain_text = "".join(format_message_dict.get("text") or []).strip()
+    message = event.get_message()
+    plain_text = message.extract_plain_text().strip() if event.reply is None and all(seg.is_text() for seg in message) else ""
     decision = await evaluate_private_access(bot, event, plain_text)
     if decision.reply_text:
         llm_sender = llm.MoeLlm(bot, event, format_message_dict)
