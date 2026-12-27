@@ -43,16 +43,21 @@ def test_collect_group_tools_scopes_and_dedupes():
     group_tools.register_group_tool_provider(
         "test_provider_a",
         lambda bot, event: [spec_a] if getattr(event, "group_id", None) == 885215108 else [],
+        tool_definitions=[spec_a.definition],
     )
     group_tools.register_group_tool_provider(
         "test_provider_dup",
         lambda bot, event: [spec_dup],
+        tool_definitions=[spec_dup.definition],
     )
     group_tools.register_group_tool_provider(
         "test_provider_broken",
         lambda bot, event: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     try:
+        all_defs = group_tools.collect_all_group_tool_definitions()
+        assert [d["name"] for d in all_defs] == ["dev_task_run"]
+
         allowed_event = SimpleNamespace(group_id=885215108, user_id=2591482572)
         tools = group_tools.collect_group_tools(None, allowed_event)
         assert [t.name for t in tools] == ["dev_task_run"]

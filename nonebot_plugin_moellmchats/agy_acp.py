@@ -604,11 +604,24 @@ class AgyAcpClient:
             ).encode("utf-8")
 
         if method == "tools/list":
+            tools_by_name: dict[str, dict[str, Any]] = {}
+            for item in self._active_mcp_tools:
+                if isinstance(item, dict) and item.get("name"):
+                    tools_by_name[str(item["name"])] = item
+            try:
+                from .group_tools import collect_all_group_tool_definitions
+
+                for item in collect_all_group_tool_definitions():
+                    name = str(item.get("name") or "").strip()
+                    if name and name not in tools_by_name:
+                        tools_by_name[name] = item
+            except Exception:
+                pass
             return 200, json.dumps(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {"tools": self._active_mcp_tools},
+                    "result": {"tools": list(tools_by_name.values())},
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
