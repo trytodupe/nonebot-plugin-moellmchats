@@ -1,0 +1,64 @@
+"""Optional scoped MCP tools supplied by other NoneBot plugins.
+
+Providers inspect `(bot, event)` synchronously and return tool specifications
+only for authorized scopes (e.g. specific groups or users). The chat plugin
+exposes those tools on the turn's `qq_context` MCP server and dispatches calls
+to their async handlers.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from typing import Any, Awaitable, Callable
+
+GroupToolHandler = Callable[[dict[str, Any]], Awaitable[Any]]
+
+
+@dataclass(frozen=True)
+class GroupToolSpec:
+    definition: dict[str, Any]
+    handler: GroupToolHandler
+    prompt_hint: str = ""
+
+    @property
+    def name(self) -> str:
+        return str(self.definition.get("name") or "").strip()
+
+
+GroupToolProvider = Callable[[Any, Any], list[GroupToolSpec] | None]
+
+_providers: dict[str, GroupToolProvider] = {}
+_logger = logging.getLogger(__name__)
+
+
+def register_group_tool_provider(name: str, provider: GroupToolProvider) -> None:
+    """Register or replace a named tool provider (safe on plugin reload)."""
+    _providers[name] = provider
+
+
+def unregister_group_tool_provider(name: str) -> None:
+    """Remove a named tool provider if present."""
+    _providers.pop(name, None)
+
+
+def collect_group_tools(bot: Any, event: Any) -> list[GroupToolSpec]:
+    """Collect scoped tools without allowing a broken provider to break chat."""
+    specs: list[GroupToolSpec] = []
+    seen_names: set[str] = set()
+    for provider_name, provider in tuple(_providers.items()):
+        try:
+            provided = provider(bot, event)
+        except Exception:
+            _logger.exception("Group tool provider %s failed", provider_name)
+            continue
+        if not provided:
+            continue
+        for spec in provided:
+            if not isinstance(spec, GroupToolSpec) or not spec.name:
+                continue
+            if spec.name in seen_names:
+                _logger.warning("Duplicate group tool name ignored: %s", spec.name)
+                continue
+            seen_names.add(spec.name)
+            specs.append(spec)
+    return specs

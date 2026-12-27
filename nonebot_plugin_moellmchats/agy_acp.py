@@ -361,14 +361,22 @@ def _pick_permission_option_id(options: Any, *, allow: bool) -> str:
     return "allow_once" if allow else "reject_once"
 
 
-def evaluate_permission_request(params: dict[str, Any]) -> tuple[bool, str]:
+def evaluate_permission_request(
+    params: dict[str, Any],
+    *,
+    extra_allowed_tools: set[str] | None = None,
+) -> tuple[bool, str]:
     if not isinstance(params, dict):
         return False, "reject_once"
 
     tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
     tool_name = _resolve_tool_identifier(tool_call, params)
 
-    allowed = tool_name not in _DENIED_TOOLS and tool_name in _ALLOWED_DIRECT_TOOLS
+    allowed_tools = _ALLOWED_DIRECT_TOOLS
+    if extra_allowed_tools:
+        allowed_tools = _ALLOWED_DIRECT_TOOLS | extra_allowed_tools
+
+    allowed = tool_name not in _DENIED_TOOLS and tool_name in allowed_tools
     option_id = _pick_permission_option_id(params.get("options"), allow=allowed)
     return allowed, option_id
 
@@ -885,7 +893,16 @@ class AgyAcpClient:
         params = msg.get("params") or {}
 
         if method == "session/request_permission":
-            allowed, option_id = evaluate_permission_request(params)
+            extra_allowed: set[str] = set()
+            for tool_def in self._active_mcp_tools:
+                if isinstance(tool_def, dict):
+                    raw_name = _normalize_tool_identifier(tool_def.get("name"))
+                    if raw_name and raw_name not in _DENIED_TOOLS:
+                        extra_allowed.add(raw_name)
+                        extra_allowed.add(f"mcp_{MCP_SERVER_NAME}_{raw_name}")
+            allowed, option_id = evaluate_permission_request(
+                params, extra_allowed_tools=extra_allowed
+            )
             tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             resolved_tool = _resolve_tool_identifier(tool_call, params)
             tool_label = (
@@ -1154,6 +1171,7 @@ class AgyAcpClient:
                 )
             finally:
                 self._active_mcp_handler = None
+                self._active_mcp_tools = list(MCP_TOOL_DEFINITIONS)
                 self._session_text_steps.pop(session_id, None)
                 self._session_images.pop(session_id, None)
                 self._session_notice_callbacks.pop(session_id, None)

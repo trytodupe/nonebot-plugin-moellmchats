@@ -44,9 +44,12 @@ from .response_utils import (
     replace_image_placeholders,
 )
 from .group_context import collect_group_context
+from .group_tools import GroupToolSpec, collect_group_tools
 from .outbound import model_reply
 from .agy_acp import (
     DEFAULT_AGY_MODEL,
+    MCP_SERVER_NAME,
+    MCP_TOOL_DEFINITIONS,
     close_shared_acp_client,
     get_agy_runtime_dir,
     get_shared_acp_client,
@@ -58,6 +61,30 @@ from .trigger_rules import contains_big_doubao_trigger
 context_dict = defaultdict(
     lambda: deque(maxlen=config_parser.get_config("max_group_history"))
 )
+
+
+def record_group_assistant_message(
+    group_id: int | str,
+    text: str,
+    *,
+    message_id: int | None = None,
+    images: list[dict] | None = None,
+    speaker_name: str = "bot",
+) -> None:
+    """Record an outbound assistant message into group context for continuity."""
+    cleaned = str(text or "").strip()
+    image_list = list(images or [])
+    if not cleaned and not image_list:
+        return
+    session_key = f"group:{group_id}"
+    context_dict[session_key].append(
+        {
+            "message_id": message_id,
+            "speaker_name": speaker_name,
+            "content": cleaned,
+            "images": image_list,
+        }
+    )
 
 IMAGE_GENERATION_NOTICE_EMOJI_ID = 10024
 
@@ -2408,9 +2435,24 @@ class MoeLlm:
         send_message_list: list[dict],
         *,
         turn_inputs_dir: Path | None = None,
+        extra_tools: list[GroupToolSpec] | None = None,
     ) -> list[dict]:
         schema_json = json.dumps(
             self._get_response_schema()["schema"], ensure_ascii=False
+        )
+        extra_tool_lines: list[str] = []
+        for spec in extra_tools or ():
+            hint = spec.prompt_hint.strip() if spec.prompt_hint else ""
+            if hint:
+                extra_tool_lines.append(f"- {hint}")
+            else:
+                desc = str(spec.definition.get("description") or "").strip()
+                extra_tool_lines.append(
+                    f"- 可调用 mcp_{MCP_SERVER_NAME}_{spec.name}"
+                    + (f"：{desc}" if desc else "。")
+                )
+        extra_tools_section = (
+            ("\n" + "\n".join(extra_tool_lines)) if extra_tool_lines else ""
         )
         blocks: list[dict] = [
             {
@@ -2423,7 +2465,8 @@ class MoeLlm:
                     "- 需要获取发言人（current_user）或被提及群友（mentioned_user_N）的 QQ 头像时，可调用 mcp_qq_context_fetch_user_avatar。\n"
                     "- 需要生成或编辑图片前，请先调用 mcp_qq_context_get_imagegen_instructions 获取提示词优化规范，再直接调用 generate_image 工具生成图片；"
                     "若需基于已有图片或头像进行改图/合成/参考，请将其本地文件路径（file_path）传入 generate_image 的 ImagePaths 参数。"
-                    "系统会自动把生成的图片发送给群聊用户，请勿声称自己无法生成或发送图片。\n"
+                    "系统会自动把生成的图片发送给群聊用户，请勿声称自己无法生成或发送图片。"
+                    f"{extra_tools_section}\n"
                     "- 请勿调用文件读写或终端命令工具。\n\n"
                     "请严格只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何额外解释或 markdown 代码块：\n"
                     f"{schema_json}"
@@ -2484,15 +2527,28 @@ class MoeLlm:
         turn_inputs_dir = (
             get_agy_runtime_dir() / "inputs" / uuid.uuid4().hex
         )
+        extra_tools = collect_group_tools(self.bot, self.event)
+        extra_tool_map = {spec.name: spec for spec in extra_tools}
+        mcp_tools = [
+            *MCP_TOOL_DEFINITIONS,
+            *(spec.definition for spec in extra_tools),
+        ]
         try:
             prompt_blocks = await self._build_agy_acp_prompt_blocks(
                 session,
                 send_message_list,
                 turn_inputs_dir=turn_inputs_dir,
+                extra_tools=extra_tools,
             )
             client = get_shared_acp_client()
 
             async def mcp_handler(tool_name: str, arguments: dict):
+                normalized = str(tool_name or "").strip()
+                prefix = f"mcp_{MCP_SERVER_NAME}_"
+                if normalized.startswith(prefix):
+                    normalized = normalized[len(prefix) :]
+                if normalized in extra_tool_map:
+                    return await extra_tool_map[normalized].handler(arguments)
                 return await self._handle_agy_mcp_tool_call(
                     session, turn_inputs_dir, tool_name, arguments
                 )
@@ -2509,6 +2565,7 @@ class MoeLlm:
                 model_info=self.model_info,
                 on_image_generation_start=self.send_generation_notice_event_once,
                 mcp_tool_handler=mcp_handler,
+                mcp_tools=mcp_tools,
                 extra_input_hashes=get_input_hashes,
             )
         finally:
