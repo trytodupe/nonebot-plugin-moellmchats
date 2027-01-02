@@ -44,6 +44,9 @@ class ConfigParser:
                 "fetch_recent_images_default_limit": 6,
                 "fetch_recent_images_max_limit": 10,
                 "fetch_recent_images_max_rounds": 3,
+                "gif_input_max_frames": 9,
+                "gif_input_max_sheet_edge": 1536,
+                "gif_output_max_bytes": 5 * 1024 * 1024,
                 "vertex_image_generation": {
                     "enabled": False,
                     "credential_env": "VERTEX_AI_API_KEY",

@@ -100,6 +100,10 @@ class ImageGenerationTest(unittest.TestCase):
         png_header = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">II", 1254, 836)
         self.assertEqual(actual_image_scale(png_header, "auto"), "1254x836")
 
+    def test_reports_actual_gif_scale(self):
+        gif_header = b"GIF89a" + struct.pack("<HH", 341, 341) + b"\x00" * 4
+        self.assertEqual(actual_image_scale(gif_header, "auto"), "341x341")
+
 
 if __name__ == "__main__":
     unittest.main()

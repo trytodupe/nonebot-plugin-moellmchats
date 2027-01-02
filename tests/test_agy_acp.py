@@ -244,8 +244,10 @@ class AgyAcpTest(unittest.TestCase):
             "mcp_qq_context_fetch_recent_images",
             "mcp_qq_context_fetch_user_avatar",
             "mcp_qq_context_get_imagegen_instructions",
+            "mcp_qq_context_assemble_gif",
             "Run mcp_qq_context_fetch_user_avatar",
             "MCP Tool fetch_user_avatar",
+            "MCP Tool assemble_gif",
         ):
             allowed, opt = agy_acp.evaluate_permission_request(
                 {"toolCall": {"name": allowed_tool}, "options": options}
@@ -539,6 +541,7 @@ class AgyAcpTest(unittest.TestCase):
                         "fetch_recent_images",
                         "fetch_user_avatar",
                         "get_imagegen_instructions",
+                        "assemble_gif",
                     ],
                 )
 
@@ -611,6 +614,41 @@ class AgyAcpTest(unittest.TestCase):
                     await client.close()
 
         asyncio.run(run_test())
+
+    def test_resolve_active_generated_image_respects_session_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp) / "runtime"
+            gemini_dir = runtime_dir / "gemini"
+            cwd_dir = runtime_dir / "cwd"
+            brain_dir = gemini_dir / "antigravity-cli" / "brain" / "sess-gif"
+            brain_dir.mkdir(parents=True, exist_ok=True)
+            cwd_dir.mkdir(parents=True, exist_ok=True)
+
+            gen_file = brain_dir / "sheet.png"
+            gen_file.write_bytes(b"\x89PNG\r\n\x1a\nsheet")
+            outside_file = Path(tmp) / "secret.png"
+            outside_file.write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+
+            client = agy_acp.AgyAcpClient(runtime_dir=runtime_dir)
+            client._gemini_dir = gemini_dir
+            client._cwd_dir = cwd_dir
+            client._current_session_id = "sess-gif"
+            client._session_generated_files["sess-gif"] = [
+                (gen_file.resolve(), gen_file.read_bytes())
+            ]
+
+            resolved_exact = client.resolve_active_generated_image(str(gen_file))
+            self.assertIsNotNone(resolved_exact)
+            assert resolved_exact is not None
+            self.assertEqual(resolved_exact[0], b"\x89PNG\r\n\x1a\nsheet")
+
+            resolved_latest = client.resolve_active_generated_image("")
+            self.assertIsNotNone(resolved_latest)
+            assert resolved_latest is not None
+            self.assertEqual(resolved_latest[0], b"\x89PNG\r\n\x1a\nsheet")
+
+            # Must reject files outside session runtime directories.
+            self.assertIsNone(client.resolve_active_generated_image(str(outside_file)))
 
 
 if __name__ == "__main__":

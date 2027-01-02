@@ -181,6 +181,17 @@ Composition/framing: wide shot, eye-level
 Constraints: period-accurate details; no modern objects; no logos or trademarks; no watermark
 ```
 
+### animated-gif-spritesheet
+```
+Use case: animated-gif-spritesheet
+Primary request: looping animated GIF of a chibi white cat waving its paw happily
+Scene/backdrop: plain solid white background in every cell (or solid chroma-key #00FF00 green ONLY when transparent background is explicitly requested)
+Subject: consistent chibi white cat with identical size, proportions, colors, and anchor position across every cell
+Style/medium: crisp anime sticker illustration with clean lineart and cel shading
+Composition/framing: exact 3x3 sprite sheet grid (3 columns by 3 rows, 9 equal-sized cells) filling the image edge-to-edge; reading order left-to-right, top-to-bottom; frame 9 transitions smoothly back into frame 1
+Constraints: NO outer margin, NO borders, NO dividing grid lines, NO text, NO frame numbers, NO camera drift between cells; keep subject anchored cleanly inside each cell so limbs never cross cell edges
+```
+
 ## Asset type templates (taxonomy-aligned)
 
 ### Website assets template
@@ -447,4 +458,12 @@ Use case: sketch-to-render
 Input images: Image 1: drawing
 Primary request: turn the drawing into a photorealistic image
 Constraints: preserve layout, proportions, and perspective; choose realistic materials and lighting; do not add new elements or text
+```
+
+### animated-gif-edit
+```
+Use case: animated-gif-edit
+Input images: Image 1: borderless 3x3 sprite sheet converted from the user's input GIF
+Primary request: edit every cell of Image 1 to add cool black sunglasses onto the character
+Constraints: keep the exact same 3x3 grid layout (3 columns by 3 rows, equal cell sizes), exact character anchor position, pose progression, timing, and background from Image 1; change only the requested element consistently across all 9 frames; NO borders, NO dividing grid lines, NO text, NO frame numbers
 ```

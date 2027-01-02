@@ -197,6 +197,8 @@ def extract_vertex_images(response: dict) -> list[bytes]:
 def image_dimensions(data: bytes) -> tuple[int, int] | None:
     if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
         return struct.unpack(">II", data[16:24])
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return struct.unpack("<HH", data[6:10])
     if not data.startswith(b"\xff\xd8"):
         return None
     offset = 2

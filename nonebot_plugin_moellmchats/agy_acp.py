@@ -56,7 +56,9 @@ def _build_doubao_agent_md(mcp_url: str | None = None) -> str:
         "  - `fetch_recent_images` (`Arguments={\"limit\": 4, \"offset\": 0}`): Fetch recent QQ group images when the user asks to reference, edit, combine, or redraw recently sent group images that are not already attached.\n"
         "  - `fetch_user_avatar` (`Arguments={\"user_ref\": \"current_user\"}` or `\"mentioned_user_1\"`): Fetch a QQ user's avatar when the user asks to generate or edit an image containing themselves or a mentioned user, or asks what their avatar looks like.\n"
         "  - `get_imagegen_instructions` (`Arguments={}`): Fetch `$imagegen` prompt-refinement rules before calling `generate_image`.\n"
+        "  - `assemble_gif` (`Arguments={\"image_path\": \"...\", \"cols\": 3, \"rows\": 3, \"fps\": 8}`): Slice a generated sprite-sheet image into an animated GIF and queue it as the reply media (replacing the raw sprite sheet).\n"
         "- Call `generate_image` directly to generate or edit images. When editing or referencing existing images or avatars, pass their local file paths in `ImagePaths`.\n"
+        "- When the user asks to generate or edit an animated GIF, first call `get_imagegen_instructions`, then call `generate_image` to draw a borderless equal-cell sprite sheet (default 3x3), and finally call `assemble_gif` to convert that sprite sheet into an animated GIF.\n"
     )
 
 
@@ -117,6 +119,48 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": [],
         },
     },
+    {
+        "name": "assemble_gif",
+        "description": (
+            "Slice a generated static grid sprite sheet into an animated GIF and replace the raw sprite sheet "
+            "in this turn's outbound media. Always call this right after generate_image when creating or editing an animated GIF."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "image_path": {
+                    "type": "string",
+                    "description": "Local file path returned by generate_image. Optional: omit to use the latest generated image in this turn.",
+                },
+                "cols": {
+                    "type": "integer",
+                    "description": "Number of columns in the sprite sheet grid (1-8, default 3).",
+                },
+                "rows": {
+                    "type": "integer",
+                    "description": "Number of rows in the sprite sheet grid (1-8, default 3).",
+                },
+                "fps": {
+                    "type": "number",
+                    "description": "Playback frames per second (1-25, default 8).",
+                },
+                "frame_count": {
+                    "type": "integer",
+                    "description": "Optional active frame count (2 to cols*rows) if trailing cells are blank.",
+                },
+                "ping_pong": {
+                    "type": "boolean",
+                    "description": "Play forward then backward for smooth back-and-forth loops (default false).",
+                },
+                "transparent_bg": {
+                    "type": "boolean",
+                    "description": "Flood-fill remove uniform edge background into GIF transparency (default false).",
+                },
+            },
+            "required": ["cols", "rows"],
+        },
+    },
 ]
 
 _ALLOWED_DIRECT_TOOLS = {
@@ -125,9 +169,11 @@ _ALLOWED_DIRECT_TOOLS = {
     "fetch_recent_images",
     "fetch_user_avatar",
     "get_imagegen_instructions",
+    "assemble_gif",
     f"mcp_{MCP_SERVER_NAME}_fetch_recent_images",
     f"mcp_{MCP_SERVER_NAME}_fetch_user_avatar",
     f"mcp_{MCP_SERVER_NAME}_get_imagegen_instructions",
+    f"mcp_{MCP_SERVER_NAME}_assemble_gif",
 }
 _IMAGE_NOTICE_TRIGGER_TOOLS = {
     "generate_image",
@@ -460,6 +506,8 @@ class AgyAcpClient:
         self._pending: dict[int | str, asyncio.Future] = {}
         self._session_text_steps: dict[str, list[list[str]]] = {}
         self._session_images: dict[str, list[bytes]] = {}
+        self._session_generated_files: dict[str, list[tuple[Path, bytes]]] = {}
+        self._current_session_id: str | None = None
         self._session_notice_callbacks: dict[str, Callable[[], Awaitable[None]]] = {}
         self._session_notice_fired: set[str] = set()
         self._background_tasks: set[asyncio.Task] = set()
@@ -979,10 +1027,11 @@ class AgyAcpClient:
                 for img_path in _extract_saved_image_paths_from_update(update):
                     if img_path.is_file():
                         try:
-                            self._session_images.setdefault(session_id, []).append(
-                                img_path.read_bytes()
+                            img_bytes = img_path.read_bytes()
+                            self._session_images.setdefault(session_id, []).append(img_bytes)
+                            self._session_generated_files.setdefault(session_id, []).append(
+                                (img_path.resolve(), img_bytes)
                             )
-                            img_path.unlink(missing_ok=True)
                         except OSError:
                             pass
             steps = self._session_text_steps.setdefault(session_id, [[]])
@@ -1013,6 +1062,108 @@ class AgyAcpClient:
                         )
                     except Exception:
                         pass
+
+    def resolve_active_generated_image(
+        self,
+        image_path: str | None = None,
+        *,
+        extra_allowed_dirs: list[Path] | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Securely resolve a generated image belonging to the active ACP session."""
+        session_id = self._current_session_id
+        recorded = (
+            self._session_generated_files.get(session_id, [])
+            if session_id
+            else []
+        )
+
+        allowed_roots: list[Path] = []
+        session_brain_dir: Path | None = None
+        if self._gemini_dir is not None and session_id:
+            session_brain_dir = (
+                self._gemini_dir / "antigravity-cli" / "brain" / session_id
+            )
+            allowed_roots.append(session_brain_dir)
+        if self._cwd_dir is not None:
+            allowed_roots.append(self._cwd_dir)
+        for extra in extra_allowed_dirs or ():
+            allowed_roots.append(Path(extra))
+
+        resolved_roots: list[Path] = []
+        for root in allowed_roots:
+            try:
+                resolved_roots.append(root.resolve())
+            except OSError:
+                continue
+
+        def _is_within_allowed_roots(path: Path) -> bool:
+            for root in resolved_roots:
+                try:
+                    path.relative_to(root)
+                    return True
+                except ValueError:
+                    continue
+            return False
+
+        raw_query = str(image_path or "").strip()
+        if not raw_query:
+            if recorded:
+                rec_path, rec_bytes = recorded[-1]
+                return rec_bytes, str(rec_path)
+            if session_brain_dir is not None:
+                brain_images, brain_paths = _extract_images_from_dir(
+                    session_brain_dir,
+                    ignore_dir_names={
+                        ".user_uploaded",
+                        ".system_generated",
+                        "scratch",
+                        "inputs",
+                    },
+                )
+                if brain_images and brain_paths:
+                    return brain_images[-1], str(brain_paths[-1])
+            return None
+
+        query_path = Path(raw_query)
+        try:
+            resolved_query = query_path.resolve()
+        except OSError:
+            resolved_query = None
+
+        # Match against recorded generated files first (exact path, resolved path, or basename).
+        for rec_path, rec_bytes in reversed(recorded):
+            if (
+                str(rec_path) == raw_query
+                or (resolved_query is not None and rec_path == resolved_query)
+                or rec_path.name == query_path.name
+            ):
+                return rec_bytes, str(rec_path)
+
+        # Otherwise check candidate paths strictly inside allowed roots.
+        candidates: list[Path] = []
+        if query_path.is_absolute():
+            candidates.append(query_path)
+        else:
+            for root in resolved_roots:
+                candidates.append(root / query_path)
+                if query_path.name != raw_query:
+                    candidates.append(root / query_path.name)
+
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if (
+                resolved.is_file()
+                and resolved.suffix.lower() in _IMAGE_EXTENSIONS
+                and _is_within_allowed_roots(resolved)
+            ):
+                try:
+                    return resolved.read_bytes(), str(resolved)
+                except OSError:
+                    continue
+        return None
 
     async def run_turn(
         self,
@@ -1081,8 +1232,10 @@ class AgyAcpClient:
                 self._active_mcp_handler = None
                 raise RuntimeError("agy acp 未返回有效的 sessionId。")
 
+            self._current_session_id = session_id
             self._session_text_steps[session_id] = [[]]
             self._session_images[session_id] = []
+            self._session_generated_files[session_id] = []
             if on_image_generation_start is not None:
                 self._session_notice_callbacks[session_id] = on_image_generation_start
 
@@ -1183,10 +1336,12 @@ class AgyAcpClient:
                     text_steps=text_steps,
                 )
             finally:
+                self._current_session_id = None
                 self._active_mcp_handler = None
                 self._active_mcp_tools = list(MCP_TOOL_DEFINITIONS)
                 self._session_text_steps.pop(session_id, None)
                 self._session_images.pop(session_id, None)
+                self._session_generated_files.pop(session_id, None)
                 self._session_notice_callbacks.pop(session_id, None)
                 self._session_notice_fired.discard(session_id)
                 try:

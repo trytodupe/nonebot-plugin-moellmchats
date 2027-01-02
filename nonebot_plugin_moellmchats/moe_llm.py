@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import os
@@ -21,6 +22,15 @@ from .ImageCache import image_cache
 from .ImageMemory import image_memory_store
 from .MessagesHandler import MessagesHandler
 from .ModelSelector import model_selector
+from .gif_utils import (
+    AssembledGif,
+    DEFAULT_GIF_INPUT_MAX_FRAMES,
+    DEFAULT_GIF_INPUT_MAX_SHEET_EDGE,
+    DEFAULT_GIF_OUTPUT_MAX_BYTES,
+    normalize_gif_spec,
+    prepare_animated_image_for_llm,
+    spritesheet_to_gif,
+)
 from .image_generation import (
     OPENAI_IMAGE_SIZE_DEFAULT,
     OPENAI_IMAGE_SIZE_EXAMPLES,
@@ -103,9 +113,38 @@ IMAGEGEN_PLUGIN_INSTRUCTIONS = """Plugin-specific image tool rules:
 - For edits, state invariants explicitly: change only the requested parts and keep identity, pose, composition, and other image details unchanged unless the user asked to change them.
 - For image references, use image_ids from the current turn, fetched recent images, or fetched avatars. Never include private platform IDs.
 - For transparent/cutout requests, ask for a perfectly flat chroma-key background unless the user explicitly asked for native transparency.
+- For animated GIF generation or editing requests, generate a borderless equal-cell sprite sheet (default 3x3, reading left-to-right top-to-bottom, NO borders, NO dividing grid lines, NO text or frame numbers, consistent character anchor position across all cells), then convert it to an animated GIF (using assemble_gif in agy_acp, or the gif parameter on image_generation/image_edit/generate_image_with_gemini).
 - For exact text in images, quote it verbatim and ask for clean readable typography.
 - After generating or editing an image, do not add a separate assistant text reply such as "done", "finished", or "here it is" unless the user explicitly asks for a caption or explanation. The image output itself is the reply.
 - Keep the final prompt concise enough to be directly sent to the Images API."""
+
+_GIF_TOOL_PARAM_SCHEMA = {
+    "type": ["object", "null"],
+    "description": (
+        "Set to null for normal static images. When generating or editing an animated GIF, "
+        "instruct the prompt to draw a borderless cols x rows sprite sheet and supply this object "
+        "so the plugin slices and encodes the result into an animated GIF."
+    ),
+    "additionalProperties": False,
+    "properties": {
+        "cols": {"type": "integer", "description": "Grid columns (1-8, default 3)."},
+        "rows": {"type": "integer", "description": "Grid rows (1-8, default 3)."},
+        "fps": {"type": "number", "description": "Playback frames per second (1-25, default 8)."},
+        "frame_count": {
+            "type": ["integer", "null"],
+            "description": "Active frame count (2 to cols*rows), or null to use all cells.",
+        },
+        "ping_pong": {
+            "type": "boolean",
+            "description": "Play forward then backward for smooth looping.",
+        },
+        "transparent_bg": {
+            "type": "boolean",
+            "description": "Flood-fill remove uniform edge background into GIF transparency.",
+        },
+    },
+    "required": ["cols", "rows", "fps", "frame_count", "ping_pong", "transparent_bg"],
+}
 
 IMAGEGEN_TOOL_INSTRUCTIONS = "\n\n".join((IMAGEGEN_PROMPT_GUIDANCE, IMAGEGEN_PLUGIN_INSTRUCTIONS))
 
@@ -657,8 +696,9 @@ class MoeLlm:
                                 "type": "integer",
                                 "description": "Number of images to generate, normally 1.",
                             },
+                            "gif": _GIF_TOOL_PARAM_SCHEMA,
                         },
-                        "required": ["prompt", "size", "n"],
+                        "required": ["prompt", "size", "n", "gif"],
                     },
                     "strict": True,
                 }
@@ -690,8 +730,9 @@ class MoeLlm:
                                 "type": "integer",
                                 "description": "Number of edited images to return, normally 1.",
                             },
+                            "gif": _GIF_TOOL_PARAM_SCHEMA,
                         },
-                        "required": ["prompt", "image_ids", "size", "n"],
+                        "required": ["prompt", "image_ids", "size", "n", "gif"],
                     },
                     "strict": True,
                 }
@@ -735,6 +776,7 @@ class MoeLlm:
                                 "items": {"type": "string"},
                                 "description": "Zero to 14 image IDs from current attachments, fetched recent images, or fetched avatars.",
                             },
+                            "gif": _GIF_TOOL_PARAM_SCHEMA,
                         },
                         "required": [
                             "prompt",
@@ -742,6 +784,7 @@ class MoeLlm:
                             "aspect_ratio",
                             "image_size",
                             "image_ids",
+                            "gif",
                         ],
                     },
                     "strict": True,
@@ -838,8 +881,9 @@ class MoeLlm:
                                 "type": "integer",
                                 "description": "Number of images to generate, normally 1.",
                             },
+                            "gif": _GIF_TOOL_PARAM_SCHEMA,
                         },
-                        "required": ["prompt", "size", "n"],
+                        "required": ["prompt", "size", "n", "gif"],
                     },
                     "strict": True,
                 }
@@ -871,8 +915,9 @@ class MoeLlm:
                                 "type": "integer",
                                 "description": "Number of edited images to return, normally 1.",
                             },
+                            "gif": _GIF_TOOL_PARAM_SCHEMA,
                         },
-                        "required": ["prompt", "image_ids", "size", "n"],
+                        "required": ["prompt", "image_ids", "size", "n", "gif"],
                     },
                     "strict": True,
                 }
@@ -927,13 +972,14 @@ class MoeLlm:
                 n = int(n)
             except (TypeError, ValueError):
                 n = 1
-            args_list.append(
-                {
-                    "prompt": prompt,
-                    "size": size,
-                    "n": max(1, min(n, 4)),
-                }
-            )
+            entry = {
+                "prompt": prompt,
+                "size": size,
+                "n": max(1, min(n, 4)),
+            }
+            if gif_spec := normalize_gif_spec(parsed.get("gif")):
+                entry["gif"] = gif_spec
+            args_list.append(entry)
         return args_list
 
     def _extract_image_edit_args(self, response: dict) -> list[dict]:
@@ -952,14 +998,15 @@ class MoeLlm:
                 n = int(n)
             except (TypeError, ValueError):
                 n = 1
-            args_list.append(
-                {
-                    "prompt": prompt,
-                    "image_ids": image_ids[:16],
-                    "size": size,
-                    "n": max(1, min(n, 4)),
-                }
-            )
+            entry = {
+                "prompt": prompt,
+                "image_ids": image_ids[:16],
+                "size": size,
+                "n": max(1, min(n, 4)),
+            }
+            if gif_spec := normalize_gif_spec(parsed.get("gif")):
+                entry["gif"] = gif_spec
+            args_list.append(entry)
         return args_list
 
     def _extract_chat_tool_calls(self, response: dict) -> list[dict]:
@@ -1112,7 +1159,37 @@ class MoeLlm:
             text = text[:500] + "..."
         return f"{action} 请求失败：HTTP {status} {text}".strip()
 
-    async def _send_image_api_response(self, session, body: dict, proxy: str | None) -> int:
+    async def _maybe_assemble_gif_bytes(
+        self, image_bytes: bytes, gif_spec: dict | None
+    ) -> tuple[bytes, str | None]:
+        if not gif_spec:
+            return image_bytes, None
+        max_output_bytes = int(
+            config_parser.get_config("gif_output_max_bytes")
+            or DEFAULT_GIF_OUTPUT_MAX_BYTES
+        )
+        assembled = await asyncio.to_thread(
+            spritesheet_to_gif,
+            image_bytes,
+            cols=gif_spec["cols"],
+            rows=gif_spec["rows"],
+            fps=gif_spec["fps"],
+            frame_count=gif_spec.get("frame_count"),
+            loop=gif_spec.get("loop", 0),
+            ping_pong=gif_spec.get("ping_pong", False),
+            transparent_bg=gif_spec.get("transparent_bg", False),
+            max_output_bytes=max_output_bytes,
+        )
+        return assembled.bytes, assembled.scale_label()
+
+    async def _send_image_api_response(
+        self,
+        session,
+        body: dict,
+        proxy: str | None,
+        *,
+        gif_spec: dict | None = None,
+    ) -> int:
         sent_count = 0
         for item in body.get("data") or []:
             image_bytes = None
@@ -1126,6 +1203,13 @@ class MoeLlm:
                     if image_response.status == 200:
                         image_bytes = await image_response.read()
             if image_bytes:
+                if gif_spec:
+                    try:
+                        image_bytes, _scale_label = await self._maybe_assemble_gif_bytes(
+                            image_bytes, gif_spec
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Failed to assemble external GIF: {exc}")
                 await self.send_reply_message(MessageSegment.image(image_bytes))
                 sent_count += 1
         return sent_count
@@ -1173,7 +1257,9 @@ class MoeLlm:
                             }
                         )
                         return "图片生成响应解析失败。"
-                    sent_count += await self._send_image_api_response(session, body, proxy)
+                    sent_count += await self._send_image_api_response(
+                        session, body, proxy, gif_spec=request.get("gif")
+                    )
         return sent_count
 
     async def _edit_external_images(self, requests: list[dict]) -> int | str:
@@ -1232,7 +1318,9 @@ class MoeLlm:
                             }
                         )
                         return "图片编辑响应解析失败。"
-                    sent_count += await self._send_image_api_response(session, body, proxy)
+                    sent_count += await self._send_image_api_response(
+                        session, body, proxy, gif_spec=request.get("gif")
+                    )
         return sent_count
 
     def _extract_fetch_recent_images_args(self, response: dict) -> dict | None:
@@ -1253,8 +1341,9 @@ class MoeLlm:
         *,
         model: str,
         scale: str,
+        scale_override: str | None = None,
     ) -> None:
-        actual_scale = actual_image_scale(image_bytes, scale)
+        actual_scale = scale_override or actual_image_scale(image_bytes, scale)
         message = MessageSegment.image(image_bytes) + MessageSegment.text(
             f"\n模型：{model} · Scale：{actual_scale}"
         )
@@ -1291,6 +1380,8 @@ class MoeLlm:
             response, "generate_image_with_gemini"
         ):
             if request := normalize_vertex_image_request(arguments):
+                if gif_spec := normalize_gif_spec(arguments.get("gif")):
+                    request["gif"] = gif_spec
                 requests.append(request)
         return requests
 
@@ -1361,10 +1452,23 @@ class MoeLlm:
                     if requested_scale == "MODEL_SELECTED":
                         requested_scale = request["aspect_ratio"]
                     for image_bytes in images:
+                        scale_override = None
+                        if gif_spec := request.get("gif"):
+                            try:
+                                image_bytes, scale_override = await self._maybe_assemble_gif_bytes(
+                                    image_bytes, gif_spec
+                                )
+                            except Exception as exc:
+                                logger.warning(f"Failed to assemble Vertex GIF: {exc}")
+                        send_kwargs = {
+                            "model": request["model"],
+                            "scale": requested_scale,
+                        }
+                        if scale_override is not None:
+                            send_kwargs["scale_override"] = scale_override
                         await self._send_image_with_metadata(
                             image_bytes,
-                            model=request["model"],
-                            scale=requested_scale,
+                            **send_kwargs,
                         )
                         sent_count += 1
         return sent_count
@@ -1605,6 +1709,14 @@ class MoeLlm:
         prepared = []
         proxy = self.model_info.get("proxy")
         group = getattr(self.event, "group_id", f"private:{self.user_id}") if remember_in_group else f"avatar:{self.user_id}"
+        gif_max_frames = int(
+            config_parser.get_config("gif_input_max_frames")
+            or DEFAULT_GIF_INPUT_MAX_FRAMES
+        )
+        gif_max_sheet_edge = int(
+            config_parser.get_config("gif_input_max_sheet_edge")
+            or DEFAULT_GIF_INPUT_MAX_SHEET_EDGE
+        )
         for source_index, image in enumerate(images):
             downloaded = await image_cache.read_image(
                 image, group_id=group, user_id=self.user_id,
@@ -1613,17 +1725,36 @@ class MoeLlm:
             if downloaded is None:
                 continue
             image_bytes, mime_type = downloaded
-            filename = "image." + mime_type.split("/", 1)[-1]
             digest = hashlib.sha256(image_bytes).hexdigest()
             image_id = f"img_sha256_{digest[:16]}"
+            payload_bytes = image_bytes
+            payload_mime = mime_type
+            gif_note = ""
+            if str(mime_type or "").split(";", 1)[0].strip().lower() in {"image/gif", "image/webp"}:
+                converted = await asyncio.to_thread(
+                    prepare_animated_image_for_llm,
+                    image_bytes,
+                    mime_type,
+                    max_frames=gif_max_frames,
+                    max_sheet_edge=gif_max_sheet_edge,
+                )
+                if converted is not None:
+                    payload_bytes = converted.bytes
+                    payload_mime = converted.mime_type
+                    gif_note = converted.describe_for_llm()
+
+            filename = "image." + payload_mime.split("/", 1)[-1]
             summary = image_memory_store.get_summary(image_id)
             image["image_id"] = image_id
             image["mime_type"] = mime_type
-            self.image_inputs_by_id[image_id] = {
-                "bytes": image_bytes,
-                "mime_type": mime_type,
+            input_entry = {
+                "bytes": payload_bytes,
+                "mime_type": payload_mime,
                 "filename": filename,
             }
+            if gif_note:
+                input_entry["gif_note"] = gif_note
+            self.image_inputs_by_id[image_id] = input_entry
             if summary and not include_known_images:
                 image["summary"] = summary
                 prepared.append(
@@ -1635,16 +1766,17 @@ class MoeLlm:
                     }
                 )
                 continue
-            data_url = f"data:{mime_type};base64," + base64.b64encode(image_bytes).decode()
-            prepared.append(
-                {
-                    "image_id": image_id,
-                    "mime_type": mime_type,
-                    "data_url": data_url,
-                    "known": False,
-                    "source_index": source_index,
-                }
-            )
+            data_url = f"data:{payload_mime};base64," + base64.b64encode(payload_bytes).decode()
+            item = {
+                "image_id": image_id,
+                "mime_type": payload_mime,
+                "data_url": data_url,
+                "known": False,
+                "source_index": source_index,
+            }
+            if gif_note:
+                item["gif_note"] = gif_note
+            prepared.append(item)
         return prepared
 
     async def _prepare_current_images(self, session) -> list[dict]:
@@ -1713,10 +1845,14 @@ class MoeLlm:
                 }
             )
         for image in prepared_images:
+            gif_note = image.get("gif_note")
+            label = f"Attachment for fetched recent image [image:{image['image_id']}]"
+            if gif_note:
+                label += f" ({gif_note})"
             content.append(
                 {
                     "type": "input_text",
-                    "text": f"Attachment for fetched recent image [image:{image['image_id']}]",
+                    "text": label,
                 }
             )
             content.append({"type": "input_image", "image_url": image["data_url"]})
@@ -1784,10 +1920,14 @@ class MoeLlm:
         current_text = replace_image_placeholders(current_text, markers)
         current_content: list[dict] = [{"type": "input_text", "text": current_text}]
         for image in new_images:
+            gif_note = image.get("gif_note")
+            label = f"Attachment for [image:{image['image_id']}]"
+            if gif_note:
+                label += f" ({gif_note})"
             current_content.append(
                 {
                     "type": "input_text",
-                    "text": f"Attachment for [image:{image['image_id']}]",
+                    "text": label,
                 }
             )
             current_content.append(
@@ -2297,6 +2437,10 @@ class MoeLlm:
         turn_inputs_dir: Path,
         tool_name: str,
         arguments: dict,
+        *,
+        acp_client=None,
+        assembled_gifs: list[AssembledGif] | None = None,
+        suppressed_image_hashes: set[str] | None = None,
     ) -> list[dict] | str:
         normalized = tool_name.strip()
         if normalized.startswith("mcp_qq_context_"):
@@ -2306,6 +2450,79 @@ class MoeLlm:
             self.imagegen_instructions_provided = True
             await self.send_generation_notice_event_once()
             return IMAGEGEN_TOOL_INSTRUCTIONS
+
+        if normalized == "assemble_gif":
+            spec = normalize_gif_spec(arguments)
+            if spec is None:
+                return json.dumps(
+                    {
+                        "error": "无效的 GIF 参数，请提供合法的 cols/rows（1-8，且总帧数 >= 2）。"
+                    },
+                    ensure_ascii=False,
+                )
+            image_path = arguments.get("image_path")
+            resolved = None
+            if acp_client is not None and hasattr(
+                acp_client, "resolve_active_generated_image"
+            ):
+                resolved = acp_client.resolve_active_generated_image(
+                    image_path,
+                    extra_allowed_dirs=[turn_inputs_dir],
+                )
+            elif image_path:
+                try:
+                    candidate = Path(str(image_path)).resolve()
+                    allowed_root = turn_inputs_dir.resolve()
+                    candidate.relative_to(allowed_root)
+                    if candidate.is_file():
+                        resolved = (candidate.read_bytes(), str(candidate))
+                except (OSError, ValueError):
+                    resolved = None
+            if resolved is None:
+                return json.dumps(
+                    {
+                        "error": "未找到可用于合成 GIF 的生成图片，请先调用 generate_image 生成精灵图并传入其本地路径。"
+                    },
+                    ensure_ascii=False,
+                )
+            raw_bytes, _resolved_path = resolved
+            max_output_bytes = int(
+                config_parser.get_config("gif_output_max_bytes")
+                or DEFAULT_GIF_OUTPUT_MAX_BYTES
+            )
+            try:
+                assembled = await asyncio.to_thread(
+                    spritesheet_to_gif,
+                    raw_bytes,
+                    cols=spec["cols"],
+                    rows=spec["rows"],
+                    fps=spec["fps"],
+                    frame_count=spec.get("frame_count"),
+                    loop=spec.get("loop", 0),
+                    ping_pong=spec.get("ping_pong", False),
+                    transparent_bg=spec.get("transparent_bg", False),
+                    max_output_bytes=max_output_bytes,
+                )
+            except Exception as exc:
+                return json.dumps(
+                    {"error": f"合成 GIF 失败：{exc}"},
+                    ensure_ascii=False,
+                )
+            if suppressed_image_hashes is not None:
+                suppressed_image_hashes.add(hashlib.sha256(raw_bytes).hexdigest())
+            if assembled_gifs is not None:
+                assembled_gifs.append(assembled)
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "frames": assembled.frame_count,
+                    "size": f"{assembled.width}x{assembled.height}",
+                    "fps": assembled.fps,
+                    "bytes": len(assembled.bytes),
+                    "note": "GIF 已合成并加入本轮发送队列（原精灵图不会重复发送）。无需再输出额外完成提示文字。",
+                },
+                ensure_ascii=False,
+            )
 
         if normalized == "fetch_user_avatar":
             user_ref = str(arguments.get("user_ref") or "").strip()
@@ -2397,13 +2614,14 @@ class MoeLlm:
                 image_id = img["image_id"]
                 file_path = self._stage_agy_input_image(turn_inputs_dir, image_id)
                 summary = image_memory_store.get_summary(image_id) or ""
-                items.append(
-                    {
-                        "image_id": image_id,
-                        "file_path": file_path,
-                        "summary": summary,
-                    }
-                )
+                item_meta = {
+                    "image_id": image_id,
+                    "file_path": file_path,
+                    "summary": summary,
+                }
+                if gif_note := img.get("gif_note"):
+                    item_meta["gif_info"] = gif_note
+                items.append(item_meta)
                 info = self.image_inputs_by_id.get(image_id)
                 if info and info.get("bytes"):
                     image_blocks.append(
@@ -2465,7 +2683,8 @@ class MoeLlm:
                     "- 需要获取发言人（current_user）或被提及群友（mentioned_user_N）的 QQ 头像时，可调用 mcp_qq_context_fetch_user_avatar。\n"
                     "- 需要生成或编辑图片前，请先调用 mcp_qq_context_get_imagegen_instructions 获取提示词优化规范，再直接调用 generate_image 工具生成图片；"
                     "若需基于已有图片或头像进行改图/合成/参考，请将其本地文件路径（file_path）传入 generate_image 的 ImagePaths 参数。"
-                    "系统会自动把生成的图片发送给群聊用户，请勿声称自己无法生成或发送图片。"
+                    "若用户要求生成或编辑动图/GIF，请先用 generate_image 生成无边框等分网格精灵图（默认 3x3），再调用 mcp_qq_context_assemble_gif 将其还原为动图 GIF。"
+                    "系统会自动把生成的图片或 GIF 发送给群聊用户，请勿声称自己无法生成或发送图片/GIF。"
                     f"{extra_tools_section}\n"
                     "- 请勿调用文件读写或终端命令工具。\n\n"
                     "请严格只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何额外解释或 markdown 代码块：\n"
@@ -2505,10 +2724,12 @@ class MoeLlm:
 
         if turn_inputs_dir is not None and self.image_inputs_by_id:
             staged_lines = []
-            for image_id in self.image_inputs_by_id:
+            for image_id, info in self.image_inputs_by_id.items():
                 staged_path = self._stage_agy_input_image(turn_inputs_dir, image_id)
                 if staged_path:
-                    staged_lines.append(f"- [image:{image_id}]: {staged_path}")
+                    gif_note = info.get("gif_note") if isinstance(info, dict) else ""
+                    suffix = f" ({gif_note})" if gif_note else ""
+                    staged_lines.append(f"- [image:{image_id}]: {staged_path}{suffix}")
             if staged_lines:
                 blocks.append(
                     {
@@ -2533,6 +2754,8 @@ class MoeLlm:
             *MCP_TOOL_DEFINITIONS,
             *(spec.definition for spec in extra_tools),
         ]
+        assembled_gifs: list[AssembledGif] = []
+        suppressed_image_hashes: set[str] = set()
         try:
             prompt_blocks = await self._build_agy_acp_prompt_blocks(
                 session,
@@ -2550,7 +2773,13 @@ class MoeLlm:
                 if normalized in extra_tool_map:
                     return await extra_tool_map[normalized].handler(arguments)
                 return await self._handle_agy_mcp_tool_call(
-                    session, turn_inputs_dir, tool_name, arguments
+                    session,
+                    turn_inputs_dir,
+                    tool_name,
+                    arguments,
+                    acp_client=client,
+                    assembled_gifs=assembled_gifs,
+                    suppressed_image_hashes=suppressed_image_hashes,
                 )
 
             def get_input_hashes() -> set[str]:
@@ -2588,9 +2817,13 @@ class MoeLlm:
                 if image_id and item.get("summary"):
                     merged_memories[image_id] = item
         image_memories = list(merged_memories.values())
-        generated_images = turn_result.images or []
+        generated_images = [
+            img_bytes
+            for img_bytes in (turn_result.images or [])
+            if hashlib.sha256(img_bytes).hexdigest() not in suppressed_image_hashes
+        ]
 
-        if not assistant_reply and not generated_images:
+        if not assistant_reply and not generated_images and not assembled_gifs:
             if self.fetched_images and self._looks_like_recent_image_request():
                 return f"这轮模型没返回文本或图片；我这边只取到了 {len(self.fetched_images)} 张群缓存图。"
             return "模型返回了空结果，请再试一次。"
@@ -2609,6 +2842,14 @@ class MoeLlm:
                 img_bytes,
                 model=image_model_label,
                 scale="auto",
+            )
+            sent_images += 1
+        for assembled in assembled_gifs:
+            await self._send_image_with_metadata(
+                assembled.bytes,
+                model=image_model_label,
+                scale=assembled.scale_label(),
+                scale_override=assembled.scale_label(),
             )
             sent_images += 1
 

@@ -1243,6 +1243,159 @@ class MoeLlmImageToolsTest(unittest.TestCase):
             self.assertTrue(staged_file.is_file())
             self.assertEqual(staged_file.read_bytes(), b"avatar-bytes")
 
+    def test_agy_acp_edit_gif_end_to_end_pipeline(self):
+        import hashlib
+        import io
+        import tempfile
+        from PIL import Image, ImageDraw
+
+        # 1. Build a real 4-frame animated input GIF.
+        input_frames = []
+        for idx, color in enumerate(
+            [(220, 60, 60), (60, 220, 60), (60, 60, 220), (220, 220, 60)]
+        ):
+            frame = Image.new("RGB", (64, 64), color)
+            ImageDraw.Draw(frame).ellipse((16, 16, 48, 48), fill=(255, 255, 255))
+            input_frames.append(frame)
+        in_buf = io.BytesIO()
+        input_frames[0].save(
+            in_buf,
+            format="GIF",
+            save_all=True,
+            append_images=input_frames[1:],
+            duration=120,
+            loop=0,
+            disposal=2,
+        )
+        input_gif_bytes = in_buf.getvalue()
+        expected_image_id = "img_sha256_" + hashlib.sha256(input_gif_bytes).hexdigest()[:16]
+
+        bot = SimpleNamespace(send=AsyncMock())
+        llm = MoeLlm(
+            bot=bot,
+            event=SimpleNamespace(user_id=1, group_id=2, message_id=42),
+            format_message_dict={},
+        )
+        llm.prompt = "base prompt"
+        llm.is_objective = True
+        llm.model_info = {"model": "gemini-helium-medium", "api_style": "agy_acp"}
+        llm.messages_handler = SimpleNamespace(
+            user_refs=[],
+            current_images=[{"source_url": "https://example.com/in.gif"}],
+            current_text="给这个动图加个墨镜[图片]",
+            post_process=MagicMock(),
+            update_current_user_message_with_image_summaries=lambda: None,
+        )
+
+        # 2. Fake ACP client simulates reading the staged PNG sprite sheet, editing every cell,
+        #    and calling MCP assemble_gif to produce the final edited GIF.
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp) / "brain"
+            brain_dir.mkdir(parents=True, exist_ok=True)
+            edited_sheet_path = brain_dir / "edited_sheet.png"
+
+            class FakeAcpClient:
+                def __init__(self):
+                    self._generated_bytes = b""
+
+                def resolve_active_generated_image(
+                    self, image_path=None, *, extra_allowed_dirs=None
+                ):
+                    if image_path in (None, "", str(edited_sheet_path), edited_sheet_path.name):
+                        return self._generated_bytes, str(edited_sheet_path)
+                    return None
+
+                async def run_turn(
+                    self,
+                    *,
+                    prompt_blocks,
+                    model_info=None,
+                    on_image_generation_start=None,
+                    mcp_tool_handler=None,
+                    mcp_tools=None,
+                    extra_input_hashes=None,
+                ):
+                    # Verify the input GIF was converted to a static 2x2 PNG sprite sheet with metadata.
+                    text_joined = "\n".join(
+                        b.get("text", "") for b in prompt_blocks if b.get("type") == "text"
+                    )
+                    self.assert_in_text = text_joined
+                    image_blocks = [b for b in prompt_blocks if b.get("type") == "image"]
+                    assert len(image_blocks) == 1
+                    assert image_blocks[0]["mimeType"] == "image/png"
+                    assert "2x2 static sprite sheet" in text_joined
+
+                    # Load the stitched input sheet from the staged input bytes and apply an edit.
+                    stitched_bytes = base64.b64decode(image_blocks[0]["data"])
+                    with Image.open(io.BytesIO(stitched_bytes)) as sheet:
+                        edited = sheet.convert("RGB")
+                        draw = ImageDraw.Draw(edited)
+                        cw, ch = edited.width // 2, edited.height // 2
+                        for r in range(2):
+                            for c in range(2):
+                                draw.rectangle(
+                                    (c * cw + 18, r * ch + 24, c * cw + 46, r * ch + 36),
+                                    fill=(15, 15, 15),
+                                )
+                        out_buf = io.BytesIO()
+                        edited.save(out_buf, format="PNG")
+                        self._generated_bytes = out_buf.getvalue()
+                        edited_sheet_path.write_bytes(self._generated_bytes)
+
+                    # Agent invokes assemble_gif MCP tool.
+                    assert mcp_tool_handler is not None
+                    res_json = await mcp_tool_handler(
+                        "mcp_qq_context_assemble_gif",
+                        {
+                            "image_path": str(edited_sheet_path),
+                            "cols": 2,
+                            "rows": 2,
+                            "fps": 8,
+                        },
+                    )
+                    res_payload = json.loads(res_json)
+                    assert res_payload["status"] == "ok"
+                    assert res_payload["frames"] == 4
+
+                    return SimpleNamespace(
+                        text='{"assistant_reply":"好了","image_memories":[]}',
+                        text_steps=['{"assistant_reply":"好了","image_memories":[]}'],
+                        images=[self._generated_bytes],
+                        session_id="sess-e2e",
+                    )
+
+            fake_client = FakeAcpClient()
+            with (
+                patch.object(
+                    moe_llm.image_cache,
+                    "read_image",
+                    AsyncMock(return_value=(input_gif_bytes, "image/gif")),
+                ),
+                patch.object(moe_llm.image_memory_store, "get_summary", return_value=None),
+                patch.object(moe_llm, "get_shared_acp_client", return_value=fake_client),
+            ):
+                result = asyncio.run(
+                    llm.agy_acp_llm_chat(
+                        object(), [{"role": "user", "content": "给这个动图加个墨镜[图片]"}]
+                    )
+                )
+
+        self.assertTrue(result)
+        self.assertIn(expected_image_id, llm.image_inputs_by_id)
+        self.assertEqual(llm.image_inputs_by_id[expected_image_id]["mime_type"], "image/png")
+        # Exactly one outbound message: the reconstructed GIF (raw sprite sheet suppressed, redundant text suppressed).
+        bot.send.assert_awaited_once()
+        _event, sent_msg = bot.send.await_args.args
+        img_seg = next(seg for seg in sent_msg.segments if seg.type == "image")
+        text_seg = next(seg for seg in sent_msg.segments if seg.type == "text")
+        gif_bytes = img_seg.data["file"]
+        self.assertTrue(gif_bytes.startswith((b"GIF87a", b"GIF89a")))
+        self.assertIn("GIF 64x64 · 4帧", text_seg.data["text"])
+        with Image.open(io.BytesIO(gif_bytes)) as out_gif:
+            self.assertEqual(out_gif.n_frames, 4)
+            out_gif.seek(0)
+            self.assertLess(max(out_gif.convert("RGB").getpixel((32, 30))), 40)
+
 
 if __name__ == "__main__":
     unittest.main()
