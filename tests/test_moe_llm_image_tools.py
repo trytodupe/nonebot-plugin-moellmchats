@@ -1371,7 +1371,11 @@ class MoeLlmImageToolsTest(unittest.TestCase):
                     "read_image",
                     AsyncMock(return_value=(input_gif_bytes, "image/gif")),
                 ),
-                patch.object(moe_llm.image_memory_store, "get_summary", return_value=None),
+                patch.object(
+                    moe_llm.image_memory_store,
+                    "get_summary",
+                    return_value="stale static summary from earlier run",
+                ),
                 patch.object(moe_llm, "get_shared_acp_client", return_value=fake_client),
             ):
                 result = asyncio.run(

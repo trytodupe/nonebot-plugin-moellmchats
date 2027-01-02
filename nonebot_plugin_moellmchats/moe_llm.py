@@ -113,7 +113,7 @@ IMAGEGEN_PLUGIN_INSTRUCTIONS = """Plugin-specific image tool rules:
 - For edits, state invariants explicitly: change only the requested parts and keep identity, pose, composition, and other image details unchanged unless the user asked to change them.
 - For image references, use image_ids from the current turn, fetched recent images, or fetched avatars. Never include private platform IDs.
 - For transparent/cutout requests, ask for a perfectly flat chroma-key background unless the user explicitly asked for native transparency.
-- For animated GIF generation or editing requests, generate a borderless equal-cell sprite sheet (default 3x3, reading left-to-right top-to-bottom, NO borders, NO dividing grid lines, NO text or frame numbers, consistent character anchor position across all cells), then convert it to an animated GIF (using assemble_gif in agy_acp, or the gif parameter on image_generation/image_edit/generate_image_with_gemini).
+- For animated GIF generation requests—AND whenever the user asks to edit, redraw, restyle, or swap a character in an input/referenced image that was converted from an animated GIF/WebP sprite sheet (even if the user didn't explicitly write "GIF")—preserve it as an animated GIF by default unless the user asks for a static image: generate/edit the full borderless equal-cell sprite sheet (matching the input grid or default 3x3, reading left-to-right top-to-bottom, NO borders, NO dividing grid lines, NO text or frame numbers, consistent anchor position across all cells), then convert it to an animated GIF (using assemble_gif in agy_acp, or the gif parameter on image_generation/image_edit/generate_image_with_gemini; pass transparent_bg=true if preserving a transparent sticker background).
 - For exact text in images, quote it verbatim and ask for clean readable typography.
 - After generating or editing an image, do not add a separate assistant text reply such as "done", "finished", or "here it is" unless the user explicitly asks for a caption or explanation. The image output itself is the reply.
 - Keep the final prompt concise enough to be directly sent to the Images API."""
@@ -1779,11 +1779,17 @@ class MoeLlm:
             prepared.append(item)
         return prepared
 
-    async def _prepare_current_images(self, session) -> list[dict]:
+    async def _prepare_current_images(
+        self, session, *, include_known_images: bool | None = None
+    ) -> list[dict]:
         return await self._prepare_images(
             session,
             self.messages_handler.current_images,
-            include_known_images=self.imagegen_instructions_provided,
+            include_known_images=(
+                self.imagegen_instructions_provided
+                if include_known_images is None
+                else include_known_images
+            ),
         )
 
     async def _prepare_user_avatar(self, session, user_ref: str) -> dict | None:
@@ -1901,12 +1907,18 @@ class MoeLlm:
         return input_items
 
     async def _build_current_message_content(
-        self, session, current_text: str
+        self,
+        session,
+        current_text: str,
+        *,
+        include_known_images: bool | None = None,
     ) -> str | list[dict]:
         if not (self._supports_image_input() and self.messages_handler.current_images):
             return current_text
 
-        prepared_images = await self._prepare_current_images(session)
+        prepared_images = await self._prepare_current_images(
+            session, include_known_images=include_known_images
+        )
         markers = ["[图片暂不可用]"] * len(self.messages_handler.current_images)
         new_images = []
         for image in prepared_images:
@@ -2683,7 +2695,7 @@ class MoeLlm:
                     "- 需要获取发言人（current_user）或被提及群友（mentioned_user_N）的 QQ 头像时，可调用 mcp_qq_context_fetch_user_avatar。\n"
                     "- 需要生成或编辑图片前，请先调用 mcp_qq_context_get_imagegen_instructions 获取提示词优化规范，再直接调用 generate_image 工具生成图片；"
                     "若需基于已有图片或头像进行改图/合成/参考，请将其本地文件路径（file_path）传入 generate_image 的 ImagePaths 参数。"
-                    "若用户要求生成或编辑动图/GIF，请先用 generate_image 生成无边框等分网格精灵图（默认 3x3），再调用 mcp_qq_context_assemble_gif 将其还原为动图 GIF。"
+                    "若用户要求生成动图/GIF，或者要求修改/重绘/换人/编辑一张本身就是动图（标注为 animated GIF/WebP 并已拼成静态精灵图）的输入/引用图片（即使用户未明说“GIF”或“动图”，除非明确要求静态图），都必须保持动图输出：先用 generate_image 按原网格（或默认 3x3）生成/编辑完整的无边框等分精灵图，再调用 mcp_qq_context_assemble_gif 还原为动图 GIF（若原图标注为透明底且适合保留表情包透明背景，可传 transparent_bg=true）。"
                     "系统会自动把生成的图片或 GIF 发送给群聊用户，请勿声称自己无法生成或发送图片/GIF。"
                     f"{extra_tools_section}\n"
                     "- 请勿调用文件读写或终端命令工具。\n\n"
@@ -2718,7 +2730,9 @@ class MoeLlm:
 
         current_message = send_message_list[-1]
         current_content = await self._build_current_message_content(
-            session, str(current_message.get("content") or "")
+            session,
+            str(current_message.get("content") or ""),
+            include_known_images=True,
         )
         blocks.extend(responses_content_to_acp_blocks(current_content))
 

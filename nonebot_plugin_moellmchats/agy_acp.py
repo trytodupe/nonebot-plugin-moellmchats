@@ -58,7 +58,7 @@ def _build_doubao_agent_md(mcp_url: str | None = None) -> str:
         "  - `get_imagegen_instructions` (`Arguments={}`): Fetch `$imagegen` prompt-refinement rules before calling `generate_image`.\n"
         "  - `assemble_gif` (`Arguments={\"image_path\": \"...\", \"cols\": 3, \"rows\": 3, \"fps\": 8}`): Slice a generated sprite-sheet image into an animated GIF and queue it as the reply media (replacing the raw sprite sheet).\n"
         "- Call `generate_image` directly to generate or edit images. When editing or referencing existing images or avatars, pass their local file paths in `ImagePaths`.\n"
-        "- When the user asks to generate or edit an animated GIF, first call `get_imagegen_instructions`, then call `generate_image` to draw a borderless equal-cell sprite sheet (default 3x3), and finally call `assemble_gif` to convert that sprite sheet into an animated GIF.\n"
+        "- When the user asks to generate an animated GIF—OR asks to edit, redraw, restyle, or replace a character in an input/quoted image that is itself an animated GIF/WebP (marked as a converted static sprite sheet), even if the user did not explicitly say 'GIF'—you MUST keep it animated by default unless the user explicitly asks for a static image: first call `get_imagegen_instructions`, then call `generate_image` to draw/edit the full borderless equal-cell sprite sheet (matching the input grid or default 3x3), and finally call `assemble_gif` with matching `cols`, `rows`, `fps` (and `transparent_bg=true` when the original had a transparent background) to output an animated GIF.\n"
     )
 
 

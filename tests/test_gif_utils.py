@@ -223,6 +223,23 @@ class GifUtilsTest(unittest.TestCase):
             self.assertEqual(rgba.getpixel((0, 0))[3], 0)
             self.assertEqual(rgba.getpixel((48, 48))[3], 255)
 
+    def test_detects_transparent_animated_gif_and_notes_in_description(self):
+        colors = [(220, 40, 40), (40, 220, 40), (40, 40, 220), (220, 220, 40)]
+        transparent_gif = _make_animated_gif(colors, size=(64, 64), transparent=True)
+        prepared = gif_utils.prepare_animated_image_for_llm(transparent_gif, "image/gif")
+        self.assertIsNotNone(prepared)
+        assert prepared is not None
+        self.assertTrue(prepared.has_transparency)
+        self.assertIn("transparent background", prepared.describe_for_llm())
+        self.assertIn("transparent_bg=true", prepared.describe_for_llm())
+
+        opaque_gif = _make_animated_gif(colors, size=(64, 64), transparent=False)
+        prepared_opaque = gif_utils.prepare_animated_image_for_llm(opaque_gif, "image/gif")
+        self.assertIsNotNone(prepared_opaque)
+        assert prepared_opaque is not None
+        self.assertFalse(prepared_opaque.has_transparency)
+        self.assertNotIn("transparent_bg=true", prepared_opaque.describe_for_llm())
+
     def test_round_trip_edit_gif_input_to_sheet_to_edited_gif(self):
         # Simulate input GIF -> stitched sprite sheet -> edit every cell -> assemble back to GIF.
         orig_colors = [(240, 60, 60), (60, 240, 60), (60, 60, 240), (240, 240, 60)]

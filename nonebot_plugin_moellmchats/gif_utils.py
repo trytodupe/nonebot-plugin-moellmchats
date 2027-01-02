@@ -36,6 +36,7 @@ class PreparedAnimatedImage:
     frame_size: tuple[int, int]
     avg_duration_ms: int
     total_duration_ms: int
+    has_transparency: bool = False
 
     def describe_for_llm(self) -> str:
         if not self.is_animated:
@@ -50,12 +51,20 @@ class PreparedAnimatedImage:
             else orig_fps
         )
         sampled_fps = max(1.0, min(sampled_fps, 25.0))
+        transparency_note = (
+            "; original had a transparent background (composited onto white here; "
+            "if preserving sticker transparency when editing, keep a flat uniform background "
+            "and pass transparent_bg=true to assemble_gif)"
+            if self.has_transparency
+            else ""
+        )
         return (
             f"animated {kind} ({self.original_frames} original frames, {orig_w}x{orig_h}, "
             f"~{self.avg_duration_ms}ms/frame, {total_sec:.2f}s total; "
             f"converted to a borderless {self.cols}x{self.rows} static sprite sheet of "
             f"{self.sampled_frames} frames, reading left-to-right top-to-bottom; "
-            f"suggested playback fps for this {self.cols}x{self.rows} sheet: {sampled_fps:g})"
+            f"suggested playback fps for this {self.cols}x{self.rows} sheet: {sampled_fps:g}"
+            f"{transparency_note})"
         )
 
 
@@ -210,11 +219,13 @@ def _sample_frame_indices(durations_ms: list[int], target_count: int) -> list[in
     return [round(step * (total_frames - 1) / (target_count - 1)) for step in range(target_count)]
 
 
-def _composite_rgba_on_white(frame: Image.Image) -> Image.Image:
+def _composite_rgba_on_white(frame: Image.Image) -> tuple[Image.Image, bool]:
     rgba = frame.convert("RGBA")
+    alpha_min, _alpha_max = rgba.getchannel("A").getextrema()
+    has_transparency = int(alpha_min) < 255
     bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
     bg.alpha_composite(rgba)
-    return bg.convert("RGB")
+    return bg.convert("RGB"), has_transparency
 
 
 def _encode_static_sheet(sheet: Image.Image, max_png_bytes: int = MAX_INPUT_PNG_BYTES) -> tuple[bytes, str]:
@@ -255,7 +266,7 @@ def prepare_animated_image_for_llm(
             if not is_animated:
                 if normalized_mime != "image/gif":
                     return None
-                single = _composite_rgba_on_white(im)
+                single, single_transparent = _composite_rgba_on_white(im)
                 if max(single.size) > max_sheet_edge:
                     single.thumbnail((max_sheet_edge, max_sheet_edge), Image.Resampling.LANCZOS)
                 encoded, out_mime = _encode_static_sheet(single)
@@ -272,6 +283,7 @@ def prepare_animated_image_for_llm(
                     frame_size=single.size,
                     avg_duration_ms=0,
                     total_duration_ms=0,
+                    has_transparency=single_transparent,
                 )
 
             decode_limit = min(n_frames, max(2, int(max_decode_frames)))
@@ -282,6 +294,7 @@ def prepare_animated_image_for_llm(
 
             decoded_frames: list[Image.Image] = []
             durations_ms: list[int] = []
+            any_transparency = False
             for idx in range(decode_limit):
                 try:
                     im.seek(idx)
@@ -294,7 +307,9 @@ def prepare_animated_image_for_llm(
                     duration_ms = 0
                 if duration_ms < 10:
                     duration_ms = DEFAULT_FRAME_DURATION_MS
-                frame_rgb = _composite_rgba_on_white(im)
+                frame_rgb, frame_transparent = _composite_rgba_on_white(im)
+                if frame_transparent:
+                    any_transparency = True
                 if pre_scale < 1.0:
                     scaled_w = max(16, round(frame_rgb.width * pre_scale))
                     scaled_h = max(16, round(frame_rgb.height * pre_scale))
@@ -321,6 +336,7 @@ def prepare_animated_image_for_llm(
             frame_size=decoded_frames[0].size,
             avg_duration_ms=0,
             total_duration_ms=0,
+            has_transparency=any_transparency,
         )
 
     base_fw, base_fh = decoded_frames[0].size
@@ -368,6 +384,7 @@ def prepare_animated_image_for_llm(
         frame_size=(cell_w, cell_h),
         avg_duration_ms=avg_duration_ms,
         total_duration_ms=total_duration_ms,
+        has_transparency=any_transparency,
     )
 
 
